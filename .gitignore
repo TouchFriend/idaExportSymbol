@@ -1,0 +1,11 @@
+.DS_Store
+
+.qoder/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Output files
+output/
