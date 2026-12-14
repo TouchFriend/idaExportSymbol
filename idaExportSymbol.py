@@ -1,7 +1,12 @@
 # Function: IDA script plugin, export (Functions, Names) symbol from IDA (for Mach-O format)
 # Author: Crifan Li
-# Update: 20260324
+# Update: 20261211 (optimized: filter dangerous Swift symbols to prevent LLDB crash)
 # Repo: https://github.com/crifan/idaExportSymbol
+#
+# 优化内容：
+# 1. 导出时自动过滤所有会导致 LLDB demangleSymbolicReference 崩溃的符号
+# 2. 过滤规则：_TtC/_TtP、纯 $s mangled、__imp__$s、swift_ 相关、j_ thunk 等
+# 3. 增加过滤统计输出
 
 import idautils
 import idc
@@ -15,8 +20,8 @@ import sys
 import json
 import re
 import os
-from datetime import datetime,timedelta
-from datetime import time  as datetimeTime
+from datetime import datetime, timedelta
+from datetime import time as datetimeTime
 import time
 import codecs
 
@@ -32,199 +37,145 @@ isExportToFile = True
 # isExportToFile = False
 print("isExportToFile=%s" % isExportToFile)
 
-# enable demangle name or not
+# 是否启用 demangle（建议保持 True，过滤逻辑会处理危险名字）
 enableDemangleName = True
 # enableDemangleName = False
 print("enableDemangleName=%s" % enableDemangleName)
 
+# ========== 核心开关：是否过滤危险的 Swift 相关符号 ==========
+# True  = 过滤（推荐，防止 LLDB 崩溃）
+# False = 不过滤，保持原行为
+filterDangerousSwiftSymbols = True
+print("filterDangerousSwiftSymbols=%s" % filterDangerousSwiftSymbols)
+
 if isExportToFile:
-  outputFolder = None
-  print("outputFolder=%s" % outputFolder)
-
-################################################################################
-# Document
-################################################################################
-
-# IDA Python API:
-#   https://www.hex-rays.com/products/ida/support/idapython_docs/index.html
-#
-#   idc
-#     https://hex-rays.com//products/ida/support/idapython_docs/idc.html
+    outputFolder = None
+    print("outputFolder=%s" % outputFolder)
 
 ################################################################################
 # Util Function
 ################################################################################
 
 def logMain(mainStr):
-  mainDelimiter = "="*40
-  print("%s %s %s" % (mainDelimiter, mainStr, mainDelimiter))
+    mainDelimiter = "=" * 40
+    print("%s %s %s" % (mainDelimiter, mainStr, mainDelimiter))
 
 def logSub(subStr):
-  subDelimiter = "-"*30
-  print("%s %s %s" % (subDelimiter, subStr, subDelimiter))
+    subDelimiter = "-" * 30
+    print("%s %s %s" % (subDelimiter, subStr, subDelimiter))
 
 def datetimeToStr(inputDatetime, format="%Y%m%d_%H%M%S"):
-    """Convert datetime to string
-
-    Args:
-        inputDatetime (datetime): datetime value
-    Returns:
-        str
-    Raises:
-    Examples:
-        datetime.datetime(2020, 4, 21, 15, 44, 13, 2000) -> '20200421_154413'
-    """
-    datetimeStr = inputDatetime.strftime(format=format)
-    return datetimeStr
+    return inputDatetime.strftime(format=format)
 
 def getCurDatetimeStr(outputFormat="%Y%m%d_%H%M%S"):
-    """
-    get current datetime then format to string
-
-    eg:
-        20171111_220722
-
-    :param outputFormat: datetime output format
-    :return: current datetime formatted string
-    """
-    curDatetime = datetime.now()
-    curDatetimeStr = datetimeToStr(curDatetime, format=outputFormat)
-    return curDatetimeStr
+    return datetimeToStr(datetime.now(), format=outputFormat)
 
 def saveJsonToFile(fullFilename, jsonValue, indent=2, fileEncoding="utf-8"):
-    """
-        save json dict into file
-        for non-ascii string, output encoded string, without \\u xxxx
-    """
     with codecs.open(fullFilename, 'w', encoding=fileEncoding) as jsonFp:
         json.dump(jsonValue, jsonFp, indent=indent, ensure_ascii=False)
 
 def isObjcFunctionName(funcName):
-  """
-  check is ObjC function name or not
-  eg:
-    "+[WAAvatarStringsActions editAvatar]" -> True
-    "-[ParentGroupInfoViewController initWithParentGroupChatSession:userContext:recentlyLinkedGroupJIDs:]" -> True
-    "-[OKEvolveSegmentationVC proCard]_116" -> True
-    "-[WAAvatarStickerUpSellSupplementaryView .cxx_destruct]" -> True
-    "sub_10004C6D8" -> False
-    "protocol witness for RawRepresentable.init(rawValue:) in conformance UIFont.FontWeight" -> True
-  """
-  isMatchObjcFuncName = re.match(r"^[\-\+]\[\w+ [\w\.\:]+\]\w*$", funcName)
-  isObjcFuncName = bool(isMatchObjcFuncName)
-  return isObjcFuncName
+    isMatchObjcFuncName = re.match(r"^[\-\+]\[\w+ [\w\.\:]+\]\w*$", funcName)
+    return bool(isMatchObjcFuncName)
+
+def should_skip_symbol(name):
+    """
+    判断是否应该跳过该符号（防止 LLDB Swift demangle 崩溃）
+    过滤规则：
+      1. 纯 Swift mangled（$s / _$s / $S / _$S）
+      2. 导入的 Swift 符号（__imp__$s）
+      3. IDA 生成的 Swift 类方法（_TtC / _TtP / _TtGC / _TtGO）
+      4. 其他明显 Swift 相关名字
+      5. j_ 开头的 thunk
+    """
+    if not name:
+        return True
+
+    if not filterDangerousSwiftSymbols:
+        return False
+
+    # 1. 纯 Swift mangled
+    if name.startswith(("$s", "_$s", "$S", "_$S")):
+        return True
+
+    # 2. 导入的 Swift 符号
+    if name.startswith("__imp__$s") or name.startswith("__imp__$S"):
+        return True
+
+    # 3. IDA 生成的 Swift 类/协议相关
+    if any(p in name for p in ("_TtC", "_TtP", "_TtGC", "_TtGO", "_TtS")):
+        return True
+
+    # 4. 其他明显 Swift 风格
+    if any(x in name for x in (
+        "protocol witness for",
+        "lazy protocol witness",
+        "outlined init",
+        "outlined destroy",
+        "partial apply",
+        "closure #",
+        "swift_endAccess",
+        "swift_",
+        "j__swift",
+        "j_j__swift",
+    )):
+        return True
+
+    # 5. j_ 开头的 thunk（很多是 Swift 相关）
+    if name.startswith("j_") or name.startswith("j__"):
+        return True
+
+    return False
 
 #-------------------- IDA Utils --------------------
-# Note: more IDA util functions, please refer: 
-#   https://github.com/crifan/crifanLibPython/blob/master/python3/crifanLib/thirdParty/crifanIDA.py
 
 def ida_getInfo():
-  """
-  get IDA info
-  """
-  info = idaapi.get_inf_structure()
-  return info
+    return idaapi.get_inf_structure()
 
 def ida_printInfo(info):
-  """
-  print IDA info
-  """
-  version = info.version
-  print("version=%s" % version)
-  is64Bit = info.is_64bit()
-  print("is64Bit=%s" % is64Bit)
-  procName = info.procname
-  print("procName=%s" % procName)
-  entryPoint = info.start_ea
-  print("entryPoint=0x%X" % entryPoint)
-  baseAddr = info.baseaddr
-  print("baseAddr=0x%X" % baseAddr)
-
-def ida_printAllImports():
-  """
-  print all imports lib and functions inside lib"""
-  nimps = ida_nalt.get_import_module_qty()
-  print("Found %d import(s)..." % nimps)
-  for i in range(nimps):
-    name = ida_nalt.get_import_module_name(i)
-    if not name:
-      print("Failed to get import module name for [%d] %s" % (i, name))
-      name = "<unnamed>"
-    else:
-      print("[%d] %s" % (i, name))
-
-    def imp_cb(ea, name, ordinal):
-        if not name:
-            print("%08x: ordinal #%d" % (ea, ordinal))
-        else:
-            print("%08x: %s (ordinal #%d)" % (ea, name, ordinal))
-        return True
-    ida_nalt.enum_import_names(i, imp_cb)
-
-def ida_printSegment(curSeg):
-  """
-  print segment info
-    Note: in IDA, segment == section
-  """
-  segName = curSeg.name
-  segSelector = curSeg.sel
-  segStartAddr = curSeg.start_ea
-  segEndAddr = curSeg.end_ea
-  print("Segment: [0x%X-0x%X] name=%s, selector=%s : seg=%s" % (segStartAddr, segEndAddr, segName, segSelector, curSeg))
+    print("version=%s" % info.version)
+    print("is64Bit=%s" % info.is_64bit())
+    print("procName=%s" % info.procname)
+    print("entryPoint=0x%X" % info.start_ea)
+    print("baseAddr=0x%X" % info.baseaddr)
 
 def ida_getSegmentList():
-  """
-  get segment list
-  """
-  segList = []
-  segNum = ida_segment.get_segm_qty()
-  for segIdx in range(segNum):
-    curSeg = ida_segment.getnseg(segIdx)
-    segList.append(curSeg)
-  return segList
+    segList = []
+    segNum = ida_segment.get_segm_qty()
+    for segIdx in range(segNum):
+        curSeg = ida_segment.getnseg(segIdx)
+        segList.append(curSeg)
+    return segList
 
 def ida_getDemangledName(origSymbolName):
-  """
-  use IDA to get demangled name for original symbol name
-  """
-  retName = origSymbolName
-  demangledName = idc.demangle_name(origSymbolName, idc.get_inf_attr(idc.INF_SHORT_DEMNAMES))
-  if demangledName:
-    retName = demangledName
+    retName = origSymbolName
+    demangledName = idc.demangle_name(origSymbolName, idc.get_inf_attr(idc.INF_SHORT_DEMNAMES))
+    if demangledName:
+        retName = demangledName
 
-  # do extra post process:
-  # remove/replace invalid char for non-objc function name
-  isNotObjcFuncName = not isObjcFunctionName(retName)
-  if isNotObjcFuncName:
-    retName = retName.replace("?", "")
-    retName = retName.replace(" ", "_")
-    retName = retName.replace("*", "_")
-  return retName
+    isNotObjcFuncName = not isObjcFunctionName(retName)
+    if isNotObjcFuncName:
+        retName = retName.replace("?", "")
+        retName = retName.replace(" ", "_")
+        retName = retName.replace("*", "_")
+    return retName
 
 def ida_getCurrentFolder():
-  """
-  get current folder for IDA current opened binary file
-    Example:
-      -> /Users/crifan/dev/dev_root/iosReverse/WhatsApp/ipa/Payload/WhatsApp.app
-      -> /Users/crifan/dev/dev_root/iosReverse/WhatsApp/ipa/Payload/WhatsApp.app/Frameworks/SharedModules.framework
-  """
-  curFolder = None
-  
-  inputFileFullPath = ida_nalt.get_input_file_path()
-  
-  if inputFileFullPath and os.path.exists(inputFileFullPath):
-    if not inputFileFullPath.startswith("/var/containers/Bundle/Application"):
-      curFolder = os.path.dirname(inputFileFullPath)
+    curFolder = None
+    inputFileFullPath = ida_nalt.get_input_file_path()
 
-  if not curFolder:
-    print("Input file path invalid or not found. Fallback to IDB path.")
-    idb_full_path = ida_loader.get_path(ida_loader.PATH_TYPE_IDB)
-    curFolder = os.path.dirname(idb_full_path)
+    if inputFileFullPath and os.path.exists(inputFileFullPath):
+        if not inputFileFullPath.startswith("/var/containers/Bundle/Application"):
+            curFolder = os.path.dirname(inputFileFullPath)
 
-  curFolder = os.path.abspath(curFolder)
-  print("Final curFolder=%s" % curFolder)
-  return curFolder
+    if not curFolder:
+        print("Input file path invalid or not found. Fallback to IDB path.")
+        idb_full_path = ida_loader.get_path(ida_loader.PATH_TYPE_IDB)
+        curFolder = os.path.dirname(idb_full_path)
 
+    curFolder = os.path.abspath(curFolder)
+    print("Final curFolder=%s" % curFolder)
+    return curFolder
 
 ################################################################################
 # Main
@@ -242,38 +193,34 @@ idaRootFilename = ida_nalt.get_root_filename()
 print("IDA root filename: %s" % idaRootFilename)
 
 if isExportToFile:
-  if not outputFolder:
-    outputFolder = ida_getCurrentFolder()
-    print("outputFolder=%s" % outputFolder)
+    if not outputFolder:
+        outputFolder = ida_getCurrentFolder()
+        print("outputFolder=%s" % outputFolder)
 
 changeLogStr = "FunctionsNames"
-
 outputFilename = "IDASymbols"
 outputFullFilename = "%s_%s_%s_%s.json" % (idaRootFilename, outputFilename, changeLogStr, getCurDatetimeStr())
 print("outputFullFilename=%s" % outputFullFilename)
 
-# Find last valid segment end address (for filtering out invalid/external functions)
-# Try known last DATA sections in order; fallback to last segment in segment list
+# Find last valid segment end address
 lastDataSectionCandidates = ["__common", "__bss", "__data", "__objc_data", "__la_symbol_ptr", "__got"]
 lastValidEndAddr = None
 for secName in lastDataSectionCandidates:
-  seg = ida_segment.get_segm_by_name(secName)
-  if seg:
-    print("Found section '%s': [0x%X-0x%X]" % (secName, seg.start_ea, seg.end_ea))
-    if lastValidEndAddr is None or seg.end_ea > lastValidEndAddr:
-      lastValidEndAddr = seg.end_ea
+    seg = ida_segment.get_segm_by_name(secName)
+    if seg:
+        print("Found section '%s': [0x%X-0x%X]" % (secName, seg.start_ea, seg.end_ea))
+        if lastValidEndAddr is None or seg.end_ea > lastValidEndAddr:
+            lastValidEndAddr = seg.end_ea
 
 if lastValidEndAddr is None:
-  # Fallback: use the last segment's end address
-  segList = ida_getSegmentList()
-  if segList:
-    lastSeg = segList[-1]
-    lastValidEndAddr = lastSeg.end_ea
-    print("Fallback to last segment: [0x%X-0x%X]" % (lastSeg.start_ea, lastSeg.end_ea))
-  else:
-    # Ultimate fallback: no filtering
-    lastValidEndAddr = 0xFFFFFFFFFFFFFFFF
-    print("Warning: no segments found, disabling address filter")
+    segList = ida_getSegmentList()
+    if segList:
+        lastSeg = segList[-1]
+        lastValidEndAddr = lastSeg.end_ea
+        print("Fallback to last segment: [0x%X-0x%X]" % (lastSeg.start_ea, lastSeg.end_ea))
+    else:
+        lastValidEndAddr = 0xFFFFFFFFFFFFFFFF
+        print("Warning: no segments found, disabling address filter")
 
 print("End valid Functions Symbol address: 0x%X" % lastValidEndAddr)
 
@@ -283,77 +230,71 @@ logMain("Exporting IDA Symbols")
 
 logSub("Functions Symbols")
 
-functionAddrList = []
-functionIterator = idautils.Functions()
-for curFuncAddr in functionIterator:
-  functionAddrList.append(curFuncAddr)
-
+functionAddrList = list(idautils.Functions())
 totalFunctionsCount = len(functionAddrList)
 print("totalFunctionsCount=%s" % totalFunctionsCount)
 
 validFunctionsSymbolCount = 0
 invalidFunctionsSymbolCount = 0
+skippedSwiftCount = 0
 
 eliteLogPerNum = max(int(totalFunctionsCount / 100), 1)
 print("eliteLogPerNum=%s" % eliteLogPerNum)
 
 curNum = 0
 for curFunc in functionAddrList:
-  curNum += 1
-  curFuncAddrStr = "0x%X" % curFunc
-  curFuncName = idc.get_func_name(curFunc)
+    curNum += 1
+    curFuncAddrStr = "0x%X" % curFunc
+    curFuncName = idc.get_func_name(curFunc)
 
-  if enableDemangleName:
-    curFuncName = ida_getDemangledName(curFuncName)
+    if enableDemangleName:
+        curFuncName = ida_getDemangledName(curFuncName)
 
-  curFuncAttr_end = idc.get_func_attr(curFunc, attr=idc.FUNCATTR_END)
+    # ========== 过滤危险 Swift 符号 ==========
+    if should_skip_symbol(curFuncName):
+        skippedSwiftCount += 1
+        if isVerbose:
+            print("SKIP (Swift): %s" % curFuncName)
+        continue
 
-  isValid = not (curFuncAttr_end > lastValidEndAddr)
+    curFuncAttr_end = idc.get_func_attr(curFunc, attr=idc.FUNCATTR_END)
+    isValid = not (curFuncAttr_end > lastValidEndAddr)
 
-  if isValid:
-    validFunctionsSymbolCount += 1
+    if isValid:
+        validFunctionsSymbolCount += 1
 
-    isLogCurrent = False
-    if isVerbose:
-       isLogCurrent = True
+        isLogCurrent = isVerbose or (curNum % eliteLogPerNum == 0)
+
+        curFuncAttr_start = idc.get_func_attr(curFunc, attr=idc.FUNCATTR_START)
+        curFuncSize = curFuncAttr_end - curFuncAttr_start
+        curFuncSizeStr = "0x%X" % curFuncSize
+
+        if isLogCurrent:
+            print("[%d/%d] addr=%s, name=%s, size=%s" % (curNum, totalFunctionsCount, curFuncAddrStr, curFuncName, curFuncSizeStr))
+
+        curSymbolDict = {
+            "name": curFuncName,
+            "address": curFuncAddrStr,
+            "size": curFuncSizeStr,
+        }
+        functionsSymbolDictList.append(curSymbolDict)
     else:
-      if (curNum % eliteLogPerNum == 0):
-       isLogCurrent = True
-
-    curFuncAttr_start = idc.get_func_attr(curFunc, attr=idc.FUNCATTR_START)
-    curFuncSize = curFuncAttr_end - curFuncAttr_start
-    curFuncSizeStr = "0x%X" % curFuncSize
-
-    curFuncAttr_flags = idc.get_func_flags(curFunc)
-    curFuncFlagsStr = "0x%X" % curFuncAttr_flags
-
-    if isLogCurrent:
-      print("[%d/%d] addr=%s, name=%s, size=%s" % (curNum, totalFunctionsCount, curFuncAddrStr, curFuncName, curFuncSizeStr))
-    
-    curSymbolDict = {
-      "name": curFuncName,
-      "address": curFuncAddrStr,
-      "size": curFuncSizeStr,
-    }
-    functionsSymbolDictList.append(curSymbolDict)
-  else:
-    invalidFunctionsSymbolCount += 1
+        invalidFunctionsSymbolCount += 1
 
 validFunctionsSymbolCount = len(functionsSymbolDictList)
 print("validFunctionsSymbolCount=%s" % validFunctionsSymbolCount)
+print("skippedSwiftCount (Functions)=%s" % skippedSwiftCount)
 
 logSub("Names Symbols")
 
-# for later omit duplicated symbol
 funcSymDict_nameKey = {}
 funcSymDict_addressKey = {}
 for eachFuncSymDict in functionsSymbolDictList:
-  eachFuncSymName = eachFuncSymDict["name"]
-  eachFuncSymAddrStr = eachFuncSymDict["address"]
-  eachFuncSymAddr = int(eachFuncSymAddrStr, base=16)
-
-  funcSymDict_nameKey[eachFuncSymName] = eachFuncSymDict
-  funcSymDict_addressKey[eachFuncSymAddr] = eachFuncSymDict
+    eachFuncSymName = eachFuncSymDict["name"]
+    eachFuncSymAddrStr = eachFuncSymDict["address"]
+    eachFuncSymAddr = int(eachFuncSymAddrStr, base=16)
+    funcSymDict_nameKey[eachFuncSymName] = eachFuncSymDict
+    funcSymDict_addressKey[eachFuncSymAddr] = eachFuncSymDict
 
 print("len(funcSymDict_nameKey.keys())=%d" % len(funcSymDict_nameKey.keys()))
 print("len(funcSymDict_addressKey.keys())=%d" % len(funcSymDict_addressKey.keys()))
@@ -361,39 +302,48 @@ print("len(funcSymDict_addressKey.keys())=%d" % len(funcSymDict_addressKey.keys(
 totalNamesCount = 0
 invalidNameCount = 0
 dupInFuncCount = 0
+skippedSwiftNameCount = 0
 namesSymbolDictList = []
-nameTupleIterator = idautils.Names()
-for (nameAddr, nameName) in nameTupleIterator:
-  totalNamesCount += 1
-  if nameName and (nameAddr != None):
-    if enableDemangleName:
-      nameName = ida_getDemangledName(nameName)
 
-    isDupNameInFunc = nameName in funcSymDict_nameKey.keys()
-    isDupAddrInFunc = nameAddr in funcSymDict_addressKey.keys()
-    if isDupNameInFunc or isDupAddrInFunc:
-      dupInFuncCount += 1
-      if isVerbose:
-        if isDupNameInFunc and isDupAddrInFunc:
-          print("Dup name and address in functions for Names: [0x%X] %s" % (nameAddr, nameName))
-        elif isDupNameInFunc:
-          print("Dup name in functions for Names: %s" % nameName)
-        elif isDupAddrInFunc:
-          print("Dup address in functions for Names: [0x%X]" % nameAddr)
+for (nameAddr, nameName) in idautils.Names():
+    totalNamesCount += 1
+    if nameName and (nameAddr is not None):
+        if enableDemangleName:
+            nameName = ida_getDemangledName(nameName)
+
+        # ========== 过滤危险 Swift 符号 ==========
+        if should_skip_symbol(nameName):
+            skippedSwiftNameCount += 1
+            if isVerbose:
+                print("SKIP Name (Swift): %s" % nameName)
+            continue
+
+        isDupNameInFunc = nameName in funcSymDict_nameKey
+        isDupAddrInFunc = nameAddr in funcSymDict_addressKey
+        if isDupNameInFunc or isDupAddrInFunc:
+            dupInFuncCount += 1
+            if isVerbose:
+                if isDupNameInFunc and isDupAddrInFunc:
+                    print("Dup name and address in functions for Names: [0x%X] %s" % (nameAddr, nameName))
+                elif isDupNameInFunc:
+                    print("Dup name in functions for Names: %s" % nameName)
+                elif isDupAddrInFunc:
+                    print("Dup address in functions for Names: [0x%X]" % nameAddr)
+        else:
+            nameAddrStr = "0x%X" % nameAddr
+            curNamesSymbolDict = {
+                "name": nameName,
+                "address": nameAddrStr,
+            }
+            namesSymbolDictList.append(curNamesSymbolDict)
     else:
-      nameAddrStr = "0x%X" % nameAddr
-      curNamesSymbolDict = {
-        "name": nameName,
-        "address": nameAddrStr,
-      }
-      namesSymbolDictList.append(curNamesSymbolDict)
-  else:
-    invalidNameCount += 1
-    if isVerbose:
-      print("Omit: invalid Name for: [0x%X] %s" % (nameAddr, nameName))
+        invalidNameCount += 1
+        if isVerbose:
+            print("Omit: invalid Name for: [0x%X] %s" % (nameAddr, nameName))
 
 namesSymbolCount = len(namesSymbolDictList)
 print("namesSymbolCount=%s" % namesSymbolCount)
+print("skippedSwiftNameCount (Names)=%s" % skippedSwiftNameCount)
 
 logSub("Merging Symbols")
 
@@ -407,15 +357,18 @@ print("Total IDA symbols count: %d" % totalIdaSymbolCount)
 print("  Functions symbol count: %d" % validFunctionsSymbolCount)
 print("    Total Functions count: %d" % totalFunctionsCount)
 print("    Invalid Functions symbol count: %d" % invalidFunctionsSymbolCount)
+print("    Skipped dangerous Swift Functions: %d" % skippedSwiftCount)
 print("  Names symbol count: %d" % namesSymbolCount)
 print("    Total Names count: %d" % totalNamesCount)
 print("    Duplicated Names count: %d" % dupInFuncCount)
 print("    Invalid Names count: %d" % invalidNameCount)
+print("    Skipped dangerous Swift Names: %d" % skippedSwiftNameCount)
+print("  Total skipped dangerous Swift symbols: %d" % (skippedSwiftCount + skippedSwiftNameCount))
 
 if isExportToFile:
-  print("Exporting %d IDA symbol to" % totalIdaSymbolCount)
-  print("  folder: %s" % outputFolder)
-  print("  file: %s" % outputFullFilename)
-  outputFullPath = os.path.join(outputFolder, outputFullFilename)
-  saveJsonToFile(outputFullPath, idaSymbolDictList)
-  print("Export complete")
+    outputFullPath = os.path.join(outputFolder, outputFullFilename)
+    print("Saving to: %s" % outputFullPath)
+    saveJsonToFile(outputFullPath, idaSymbolDictList)
+    print("Export complete")
+else:
+    print("isExportToFile=False, skip writing file")
